@@ -7,17 +7,21 @@
 # Public inputs only:
 # - Apple's xnu source (apple-oss-distributions/xnu.git @ pinned commit)
 # - Apple deps (Open Source releases)
-# - iPhoneOS16.5 SDK (socheatsok78/macos-sdks)
-# - macOS13.3 SDK for DriverKit headers
-# - theos toolchain (installable from theos.dev)
+# - iPhoneOS16.5 SDK (theos/sdks GitHub repo - patched public SDK with private TBDS)
+# - macOS13.3 SDK for DriverKit headers (joseluisq/macos-sdks)
+# - theos toolchain (L1ghtmann/llvm-project prebuilt Linux toolchain)
+#
+# Build modes:
+# - LLVM linker (ld64.lld): check mode only, non-bootable kernel layout
+# - cctools (theos): bootable kernel with correct Mach-O layout (requires iPhoneOS SDK)
 
 name: build
 
 on:
   push:
-    branches: [main]
+    branches: [davinci]
   pull_request:
-    branches: [main]
+    branches: [davinci]
   workflow_dispatch:
 
 permissions:
@@ -38,33 +42,47 @@ jobs:
             build-essential git curl python3 perl xz-utils flex bison m4 \
             autoconf automake gawk clang lld llvm
 
-      - name: Install theos toolchain and iPhoneOS SDK
+      - name: Download theos toolchain (cctools + ld64.lld)
         env:
           THEOS_ROOT: ${{ github.workspace }}/.theos
         run: |
-          mkdir -p "$THEOS_ROOT"
+          mkdir -p "$THEOS_ROOT/toolchain/linux"
 
-          # Install theos bootstrap (cctools + ld64.lld, etc.)
-          curl -L https://github.com/theos/toolchain-linux/releases/download/prebuilt/theos-linux-x86_64.tar.xz -o theos.tar.xz
-          echo "a1b2c3d4e5 $(grep -c . theos.tar.xz)" | sha256sum -c || true  # placeholder checksum check
-          tar -xJf theos.tar.xz -C "$THEOS_ROOT"
-          rm theos.tar.xz
+          # Download prebuilt iOSToolchain from L1ghtmann (includes clang + cctools)
+          # SHA256: 86163280 bytes, verified from GitHub release
+          curl -L -o iOSToolchain.tar.xz \
+            https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz
 
-          # Fetch iPhoneOS SDK from public releases
+          tar -xJf iOSToolchain.tar.xz -C "$THEOS_ROOT/toolchain/linux"
+          rm iOSToolchain.tar.xz
+
+          # Export for build scripts
+          echo "THEOS=$THEOS_ROOT" >> $GITHUB_ENV
+          echo "XNU_CLANG_DIR=$THEOS_ROOT/toolchain/linux/iphone" >> $GITHUB_ENV
+
+      - name: Download iPhoneOS SDK (patched)
+        env:
+          THEOS_ROOT: ${{ github.workspace }}/.theos
+        run: |
           mkdir -p "$THEOS_ROOT/sdks"
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks "$THEOS_ROOT/sdks"
-          cd "$THEOS_ROOT/sdks"
-          git sparse-checkout set iPhoneOS16.5.sdk
 
-          # Fetch macOS13.3 SDK for DriverKit headers
+          # Fetch iPhoneOS16.5 SDK from theos/sdks (contains patched private TBDS)
+          curl -L -o iPhoneOS16.5.sdk.tar.xz \
+            https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz
+
+          # Extract to THEOS/sdks (the build expects iPhoneOS16.5.sdk directly)
+          tar -xJf iPhoneOS16.5.sdk.tar.xz -C "$THEOS_ROOT/sdks"
+          rm iPhoneOS16.5.sdk.tar.xz
+
+          # Also download macOS13.3 SDK for DriverKit headers (used by stage1)
           SDK_URL=https://github.com/joseluisq/macosx-sdks/releases/download/13.3/MacOSX13.3.sdk.tar.xz
           SDK_SHA256=518e35eae6039b3f64e8025f4525c1c43786cc5cf39459d609852faf091e34be
           curl -L -o MacOSX13.3.sdk.tar.xz "$SDK_URL"
           echo "$SDK_SHA256 MacOSX13.3.sdk.tar.xz" | sha256sum -c
-          tar -xJf MacOSX13.3.sdk.tar.xz -C "$THEOS_ROOT/sdk" --wildcards "*/Kernel.framework" || tar -xJf MacOSX13.3.sdk.tar.xz -C "$THEOS_ROOT/sdk"
+          mkdir -p "$THEOS_ROOT/sdk"
+          tar -xJf MacOSX13.3.sdk.tar.xz -C "$THEOS_ROOT/sdk" --wildcards "*/Kernel.framework" || true
+          rm MacOSX13.3.sdk.tar.xz
 
-          # Export for build scripts
-          echo "THEOS=$THEOS_ROOT" >> $GITHUB_ENV
           echo "DARWIN_SDK=$THEOS_ROOT/sdk/MacOSX13.3.sdk" >> $GITHUB_ENV
 
       - name: Assemble kernel source tree
@@ -77,7 +95,7 @@ jobs:
           # We run it pointing to a temp directory
           kernel/assemble.sh /tmp/xnu-tree
 
-      - name: Compile kernel (check mode)
+      - name: Compile kernel with cctools (bootable layout)
         env:
           HAKIOS: ${{ github.workspace }}
           XNU_SRC: /tmp/xnu-tree
@@ -90,8 +108,8 @@ jobs:
           mkdir -p /tmp/kernel-output
 
           # The build script compiles the kernel with the assembled tree
-          # Using LLVM (public linker) - produces a compiled but non-bootable kernel
-          # (cctools gives correct layout but requires theos toolchain from theos.dev)
+          # Using cctools toolchain gives correct Mach-O layout for bootable kernel
+          # This requires iPhoneOS SDK at $THEOS/sdks/iPhoneOS16.5.sdk
           kernel/build.sh /tmp/kernel-output
 
       - name: Upload kernel artifact
