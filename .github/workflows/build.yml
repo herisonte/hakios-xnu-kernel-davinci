@@ -67,8 +67,9 @@ jobs:
           mkdir -p "$THEOS_ROOT/sdks"
 
           # Fetch iPhoneOS16.5 SDK from theos/sdks (contains patched private TBDS)
+          # Release tag is master-146e41f (the asset commit), not a rolling tag
           curl -L -o iPhoneOS16.5.sdk.tar.xz \
-            https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz
+            https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
 
           # Extract to THEOS/sdks (the build expects iPhoneOS16.5.sdk directly)
           tar -xJf iPhoneOS16.5.sdk.tar.xz -C "$THEOS_ROOT/sdks"
