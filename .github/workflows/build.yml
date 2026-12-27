@@ -17,8 +17,10 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y git make curl ca-certificates tar xz flex bison gawk
+          sudo apt-get install -y git make curl ca-certificates tar flex bison gawk
           # gawk: the XNU syscall-table generator (makesyscalls.sh) needs GNU awk
+          # xz (for the .tar.xz inputs): preinstalled; install the tools only if missing
+          command -v xz >/dev/null 2>&1 || sudo apt-get install -y xz-utils
 
       - name: Download theos toolchain (cctools + clang)
         env:
