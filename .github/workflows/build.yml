@@ -1,121 +1,79 @@
-# Build the HakiOS XNU kernel
-#
-# What is built:
-# - kernel/assemble.sh creates a source tree from Apple's xnu-12377.121.6
-# - kernel/build.sh compiles it (check mode; cctools path for correct Mach-O layout)
-#
-# Public inputs only:
-# - Apple's xnu source (apple-oss-distributions/xnu.git @ pinned commit)
-# - Apple deps (Open Source releases)
-# - iPhoneOS16.5 SDK (theos/sdks GitHub repo - patched public SDK with private TBDS)
-# - macOS13.3 SDK for DriverKit headers (joseluisq/macos-sdks)
-# - theos toolchain (L1ghtmann/llvm-project prebuilt Linux toolchain)
-#
-# Build modes:
-# - LLVM linker (ld64.lld): check mode only, non-bootable kernel layout
-# - cctools (theos): bootable kernel with correct Mach-O layout (requires iPhoneOS SDK)
-
 name: build
 
 on:
   push:
-    branches: [davinci]
   pull_request:
-    branches: [davinci]
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -qq -y \
-            build-essential git curl python3 perl xz-utils flex bison m4 \
-            autoconf automake gawk clang lld llvm
+          sudo apt-get update
+          sudo apt-get install -y git make curl ca-certificates tar xz flex bison gawk
+          # gawk: the XNU syscall-table generator (makesyscalls.sh) needs GNU awk
 
-      - name: Download theos toolchain (cctools + ld64.lld)
+      - name: Download theos toolchain (cctools + clang)
         env:
           THEOS_ROOT: ${{ github.workspace }}/.theos
         run: |
-          mkdir -p "$THEOS_ROOT/toolchain/linux"
+          # theos layout: $THEOS/toolchain/linux/iphone/bin/{clang,ld,nm,otool,...}
+          # cctools' ld is required for a bootable kernel (correct Mach-O layout)
+          curl -L -o iostoolchain.tar.xz \
+            "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz"
+          mkdir -p "$THEOS_ROOT/toolchain"
+          # the tarball already contains the theos layout: linux/iphone/{bin,lib,share}
+          tar -xJf iostoolchain.tar.xz -C "$THEOS_ROOT/toolchain"
+          rm -f iostoolchain.tar.xz
+          echo "THEOS=$THEOS_ROOT" >> "$GITHUB_ENV"
+          echo "XNU_CLANG_DIR=$THEOS_ROOT/toolchain/linux/iphone/bin" >> "$GITHUB_ENV"
 
-          # Download prebuilt iOSToolchain from L1ghtmann (includes clang + cctools)
-          # SHA256: 86163280 bytes, verified from GitHub release
-          curl -L -o iOSToolchain.tar.xz \
-            https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz
-
-          tar -xJf iOSToolchain.tar.xz -C "$THEOS_ROOT/toolchain/linux"
-          rm iOSToolchain.tar.xz
-
-          # Export for build scripts
-          echo "THEOS=$THEOS_ROOT" >> $GITHUB_ENV
-          echo "XNU_CLANG_DIR=$THEOS_ROOT/toolchain/linux/iphone" >> $GITHUB_ENV
-
-      - name: Download iPhoneOS SDK (patched)
+      - name: Download iPhoneOS SDK (patched, public)
         env:
           THEOS_ROOT: ${{ github.workspace }}/.theos
         run: |
+          # theos' iPhoneOS16.5 SDK has a patched private.h (TBDS) the kernel needs;
+          # its release assets live under the tag master-146e41f
+          curl -L -o iphoneos-sdk.tar.xz \
+            "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz"
           mkdir -p "$THEOS_ROOT/sdks"
-
-          # Fetch iPhoneOS16.5 SDK from theos/sdks (contains patched private TBDS)
-          # Release tag is master-146e41f (the asset commit), not a rolling tag
-          curl -L -o iPhoneOS16.5.sdk.tar.xz \
-            https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
-
-          # Extract to THEOS/sdks (the build expects iPhoneOS16.5.sdk directly)
-          tar -xJf iPhoneOS16.5.sdk.tar.xz -C "$THEOS_ROOT/sdks"
-          rm iPhoneOS16.5.sdk.tar.xz
-
-          # Also download macOS13.3 SDK for DriverKit headers (used by stage1)
-          SDK_URL=https://github.com/joseluisq/macosx-sdks/releases/download/13.3/MacOSX13.3.sdk.tar.xz
-          SDK_SHA256=518e35eae6039b3f64e8025f4525c1c43786cc5cf39459d609852faf091e34be
-          curl -L -o MacOSX13.3.sdk.tar.xz "$SDK_URL"
-          echo "$SDK_SHA256 MacOSX13.3.sdk.tar.xz" | sha256sum -c
-          mkdir -p "$THEOS_ROOT/sdk"
-          tar -xJf MacOSX13.3.sdk.tar.xz -C "$THEOS_ROOT/sdk" --wildcards "*/Kernel.framework" || true
-          rm MacOSX13.3.sdk.tar.xz
-
-          echo "DARWIN_SDK=$THEOS_ROOT/sdk/MacOSX13.3.sdk" >> $GITHUB_ENV
+          tar -xJf iphoneos-sdk.tar.xz -C "$THEOS_ROOT/sdks"
+          rm -f iphoneos-sdk.tar.xz
+          # DARWIN_SDK must be the SDK root itself (build.sh checks DARWIN_SDK/usr/include)
+          echo "DARWIN_SDK=$THEOS_ROOT/sdks/iPhoneOS16.5.sdk" >> "$GITHUB_ENV"
 
       - name: Assemble kernel source tree
-        env:
-          HAKIOS: ${{ github.workspace }}
-          XNUDEPS: ${{ github.workspace }}/kernel/xnudeps
         run: |
-          mkdir -p "$XNUDEPS"
-          # The assemble.sh creates Apple's xnu source with our overlay/patches
-          # We run it pointing to a temp directory
+          mkdir -p /tmp/xnu-tree
+          # assemble.sh: XNU source (Apple's public release) + HakiOS' files
           kernel/assemble.sh /tmp/xnu-tree
 
       - name: Compile kernel with cctools (bootable layout)
         env:
           HAKIOS: ${{ github.workspace }}
           XNU_SRC: /tmp/xnu-tree
-          XNUDEPS: ${{ github.workspace }}/kernel/xnudeps
-          THEOS: ${{ env.THEOS_ROOT }}
-          DARWIN_SDK: ${{ env.DARWIN_SDK }}
-          XNU_SDK_PATH: ${{ github.workspace }}/kernel/xnu-sdk
         run: |
-          # Create output directory
-          mkdir -p /tmp/kernel-output
+          # build.sh: stage1 (Apple's public dependencies + host tools) and the kernel.
+          # THEOS, DARWIN_SDK and XNU_CLANG_DIR come from GITHUB_ENV (exported above).
+          # No argument: build.sh defaults to -j$JOBS; the kernel lands in $XNU_SRC/BUILD/obj
+          kernel/build.sh
 
-          # The build script compiles the kernel with the assembled tree
-          # Using cctools toolchain gives correct Mach-O layout for bootable kernel
-          # This requires iPhoneOS SDK at $THEOS/sdks/iPhoneOS16.5.sdk
-          kernel/build.sh /tmp/kernel-output
+      - name: Collect kernel output
+        run: |
+          mkdir -p /tmp/kernel-output
+          cp -v /tmp/xnu-tree/BUILD/obj/mach.* /tmp/kernel-output/ 2>/dev/null || true
+          cp -v /tmp/xnu-tree-deps/build.log /tmp/kernel-output/ 2>/dev/null || true
+          ls -la /tmp/kernel-output
 
       - name: Upload kernel artifact
         uses: actions/upload-artifact@v4
         with:
           name: kernel-built
-          path: /tmp/kernel-output/
-          retention-days: 7
+          path: /tmp/kernel-output
