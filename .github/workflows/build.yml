@@ -53,8 +53,8 @@ jobs:
 
       - name: Assemble kernel source tree
         run: |
-          mkdir -p /tmp/xnu-tree
-          # assemble.sh: XNU source (Apple's public release) + HakiOS' files
+          # assemble.sh: XNU source (Apple's public release) + HakiOS' files.
+          # It creates the tree itself: a pre-existing dir needs --update, so no mkdir here.
           kernel/assemble.sh /tmp/xnu-tree
 
       - name: Compile kernel with cctools (bootable layout)
